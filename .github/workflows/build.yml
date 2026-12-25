@@ -1,0 +1,269 @@
+# Copied into the public build repository, which the owner creates.
+name: Build a plugin
+run-name: ${{ inputs.key }} ${{ inputs.version }} (submission ${{ inputs.submission }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      submission:
+        required: true
+        type: string
+      repository:
+        required: true
+        type: string
+      commit:
+        required: true
+        type: string
+      folder:
+        required: false
+        type: string
+        default: ''
+      key:
+        required: true
+        type: string
+      version:
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: submission-${{ inputs.submission }}
+
+env:
+  # The shapes every job accepts; an unset one stops the step.
+  SUBMISSION_PATTERN: '^[0-9]+$'
+  REPOSITORY_PATTERN: '^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$'
+  REPOSITORY_ID_PATTERN: '^[0-9]{1,20}$'
+  COMMIT_PATTERN: '^[0-9a-f]{40}$'
+  FOLDER_PATTERN: '^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$'
+  DOT_FOLDER_PATTERN: '/\.+/'
+  KEY_PATTERN: '^[a-z][a-z0-9]{2,23}-[a-z0-9]+(-[a-z0-9]+)*$'
+  VERSION_PATTERN: '^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$'
+  SUBMISSION: ${{ inputs.submission }}
+  REPOSITORY: ${{ inputs.repository }}
+  COMMIT: ${{ inputs.commit }}
+  FOLDER: ${{ inputs.folder }}
+  KEY: ${{ inputs.key }}
+  VERSION: ${{ inputs.version }}
+  TOOL_VERSION: '1.0.0'
+  # The SHA-256 of that package on nuget.org, written when it is published; empty, no build runs.
+  TOOL_SHA256: 'f92791f0446804bb9711fe6fe35396901d2095e9d1f4e34847b32b0eb264dd03'
+  SDK_IMAGE: mcr.microsoft.com/dotnet/sdk:11.0@sha256:d50f6bd1a60bcc7a16eb0ea542e5663a7ddba5308a35f106c53e5c4465873831
+
+jobs:
+  # Runs nothing of the author: reads the repository's number, which a new one of the same name never gets.
+  identify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      repository-id: ${{ steps.repository.outputs.id }}
+    steps:
+      - name: Read the repository's number
+        id: repository
+        env:
+          # The job holds no permission: the token reads what is public.
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$REPOSITORY" =~ ${REPOSITORY_PATTERN:?} ]] || exit 1
+          [[ ! "$REPOSITORY" =~ /\.\.?$ ]] || exit 1
+          id="$(gh api "repos/$REPOSITORY" --jq '.id')"
+          [[ "$id" =~ ${REPOSITORY_ID_PATTERN:?} ]] || exit 1
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
+  # Runs the author's code, so it holds no permission and no secret.
+  build:
+    needs: identify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions: {}
+    steps:
+      - name: Check the request
+        run: |
+          [[ "$SUBMISSION" =~ ${SUBMISSION_PATTERN:?} ]] || exit 1
+          [[ "$REPOSITORY" =~ ${REPOSITORY_PATTERN:?} ]] || exit 1
+          [[ "$COMMIT" =~ ${COMMIT_PATTERN:?} ]] || exit 1
+          [[ -z "$FOLDER" || "$FOLDER" =~ ${FOLDER_PATTERN:?} ]] || exit 1
+          [[ ! "/$FOLDER/" =~ ${DOT_FOLDER_PATTERN:?} ]] || exit 1
+          [[ "$KEY" =~ ${KEY_PATTERN:?} ]] || exit 1
+          [[ "$VERSION" =~ ${VERSION_PATTERN:?} ]] || exit 1
+
+      - name: Fetch the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.repository }}
+          ref: ${{ inputs.commit }}
+          path: source
+          persist-credentials: false
+
+      - name: Prove the commit
+        run: test "$(git -C source rev-parse HEAD)" = "$COMMIT"
+
+      # GitHub serves a fork's commit under its parent's name too.
+      - name: Require the commit on a branch or a tag
+        run: |
+          git clone --quiet --bare --filter=tree:0 "https://github.com/$REPOSITORY" reach
+          [[ -n "$(git -C reach for-each-ref --contains "$COMMIT" --count=1)" ]] || exit 1
+
+      - name: Require a lock file beside every project
+        run: |
+          while IFS= read -r -d '' project; do
+            test -f "$(dirname "$project")/packages.lock.json"
+          done < <(find "source/$FOLDER" -iname '*.csproj' -print0)
+          # NuGet prefers a lock file named after the project.
+          [[ -z "$(find "source/$FOLDER" -iname 'packages.*.lock.json' -print -quit)" ]] || exit 1
+
+      # Every command of .NET runs in one pinned image: it leaves no process behind and, without a network, no socket of the host.
+      # As a container's first process the CLI may never end.
+      - name: Prepare the container
+        run: |
+          mkdir -p out "$RUNNER_TEMP/packages" "$RUNNER_TEMP/tool" "$RUNNER_TEMP/feed"
+          cat > "$RUNNER_TEMP/sdk" <<'SCRIPT'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          network="$1"
+          tool="$2"
+          shift 2
+          exec docker run --rm --init --network "$network" --user "$(id -u):$(id -g)" \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --volume "$GITHUB_WORKSPACE/source:$GITHUB_WORKSPACE/source" \
+            --volume "$GITHUB_WORKSPACE/out:$GITHUB_WORKSPACE/out" \
+            --volume "$RUNNER_TEMP/packages:$RUNNER_TEMP/packages" \
+            --volume "$RUNNER_TEMP/feed:$RUNNER_TEMP/feed:ro" \
+            --volume "$RUNNER_TEMP/tool:$RUNNER_TEMP/tool:$tool" \
+            --workdir "$GITHUB_WORKSPACE" \
+            --env HOME=/tmp --env DOTNET_CLI_HOME=/tmp --env DOTNET_NOLOGO=1 \
+            --env NUGET_PACKAGES="$RUNNER_TEMP/packages" --env MSBUILDDISABLENODEREUSE=1 --env UseSharedCompilation=false \
+            "$SDK_IMAGE" "$@"
+          SCRIPT
+          chmod +x "$RUNNER_TEMP/sdk"
+
+      - name: Fetch the packing tool and prove it is the one named
+        run: |
+          package="$RUNNER_TEMP/feed/quven.plugins.tool.$TOOL_VERSION.nupkg"
+          curl --fail --silent --show-error --location --output "$package" \
+            "https://raw.githubusercontent.com/quventv/plugin-build/main/trial/feed/Quven.Plugins.Tool.$TOOL_VERSION.nupkg"
+          curl --fail --silent --show-error --location --output "$RUNNER_TEMP/feed/quven.plugins.sdk.1.0.0.nupkg" \
+            "https://raw.githubusercontent.com/quventv/plugin-build/main/trial/feed/Quven.Plugins.Sdk.1.0.0.nupkg"
+          echo "$TOOL_SHA256  $package" | sha256sum --check --strict
+
+      - name: Install the packing tool from that file alone
+        run: |
+          "$RUNNER_TEMP/sdk" none rw dotnet tool install Quven.Plugins.Tool --tool-path "$RUNNER_TEMP/tool" \
+            --version "$TOOL_VERSION" --source "$RUNNER_TEMP/feed"
+
+      - name: Refuse projects that run their own build steps
+        run: |
+          "$RUNNER_TEMP/sdk" none ro "$RUNNER_TEMP/tool/quven-plugin" check-source "source/$FOLDER"
+
+      # The project is named: given a folder, the restore picks the file itself.
+      - name: Restore what the lock file names
+        run: |
+          shopt -s nullglob nocaseglob
+          projects=("source/$FOLDER"/*.csproj)
+          [[ ${#projects[@]} -eq 1 ]] || exit 1
+          "$RUNNER_TEMP/sdk" bridge ro dotnet restore "${projects[0]}" --locked-mode --source "$RUNNER_TEMP/feed"
+
+      - name: Pack without a network
+        run: |
+          "$RUNNER_TEMP/sdk" none ro "$RUNNER_TEMP/tool/quven-plugin" pack "source/$FOLDER" --no-restore --output out \
+            --repository "https://github.com/$REPOSITORY" --commit "$COMMIT" \
+            --expect-key "$KEY" --expect-version "$VERSION"
+
+      - name: Hand the package over
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package
+          path: out/*.zip
+          if-no-files-found: error
+          retention-days: 30
+
+  # Never runs anything of the author: it attests what the request asked.
+  attest:
+    needs: [identify, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - name: Take the package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+          path: package
+
+      - name: Describe it
+        id: package
+        env:
+          REPOSITORY_ID: ${{ needs.identify.outputs.repository-id }}
+        run: |
+          [[ "$SUBMISSION" =~ ${SUBMISSION_PATTERN:?} ]] || exit 1
+          [[ "$REPOSITORY_ID" =~ ${REPOSITORY_ID_PATTERN:?} ]] || exit 1
+          [[ "$KEY" =~ ${KEY_PATTERN:?} ]] || exit 1
+          [[ "$VERSION" =~ ${VERSION_PATTERN:?} ]] || exit 1
+          shopt -s nullglob dotglob
+          files=(package/*)
+          [[ ${#files[@]} -eq 1 && -f "${files[0]}" && ! -L "${files[0]}" ]] || exit 1
+          [[ "$(stat -c %s "${files[0]}")" -le 67108864 ]] || exit 1
+          [[ "$(basename "${files[0]}")" == "$KEY-$VERSION.zip" ]] || exit 1
+          echo "path=${files[0]}" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(sha256sum "${files[0]}" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          protocol="$(unzip -p "${files[0]}" plugin.json | jq -er '.protocol | numbers')"
+          jq -n --arg submission "$SUBMISSION" --arg repository "$REPOSITORY" --arg commit "$COMMIT" \
+            --arg folder "$FOLDER" --arg key "$KEY" --arg version "$VERSION" --arg protocol "$protocol" \
+            --arg repositoryId "$REPOSITORY_ID" \
+            '{submission: $submission, repository: $repository, repositoryId: $repositoryId, commit: $commit, folder: $folder, key: $key, version: $version, protocol: $protocol}' \
+            > predicate.json
+
+      - name: Attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ steps.package.outputs.path }}
+          predicate-type: https://quven.tv/plugin-build/v1
+          predicate-path: predicate.json
+
+      - name: Name the result by its hash
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: attested-${{ inputs.submission }}-${{ steps.package.outputs.sha256 }}
+          path: ${{ steps.package.outputs.path }}
+          if-no-files-found: error
+          retention-days: 30
+
+      # For the reviewer: a part that cannot be read is told as missing.
+      - name: Write what the package declares
+        env:
+          PACKAGE: ${{ steps.package.outputs.path }}
+          SHA256: ${{ steps.package.outputs.sha256 }}
+        run: |
+          [[ "$REPOSITORY" =~ ${REPOSITORY_PATTERN:?} ]] || exit 1
+          [[ "$COMMIT" =~ ${COMMIT_PATTERN:?} ]] || exit 1
+          [[ -z "$FOLDER" || "$FOLDER" =~ ${FOLDER_PATTERN:?} ]] || exit 1
+          [[ ! "/$FOLDER/" =~ ${DOT_FOLDER_PATTERN:?} ]] || exit 1
+          unzip -p "$PACKAGE" plugin.json | head -c 1048577 > manifest.json
+          manifest=null
+          if [[ "$(stat -c %s manifest.json)" -le 1048576 ]]; then
+            manifest="$(jq -Rs . manifest.json)"
+          fi
+          dependencies=null
+          if curl --fail --silent --show-error --location --max-time 60 --max-filesize 1048576 --output lock.json \
+              "https://raw.githubusercontent.com/$REPOSITORY/$COMMIT/${FOLDER:+$FOLDER/}packages.lock.json"; then
+            # Read as a stream, a repeated key hides no entry; every name is listed, whatever its type.
+            dependencies="$(jq -nc --stream '[inputs
+              | select(length == 2 and .[0][0] == "dependencies" and (.[0] | length) > 2)
+              | {name: .[0][2], version: (if .[0][3] == "resolved" then .[1] else null end)}] | unique | group_by(.name)
+              | map(if any(.version != null) then map(select(.version != null)) else [{name: .[0].name, version: "project"}] end)
+              | add // []' lock.json || echo null)"
+          fi
+          printf '{"sha256":"%s","manifest":%s,"dependencies":%s}' "$SHA256" "$manifest" "${dependencies:-null}" > declaration.json
+
+      # A name already taken fails the job: nothing else may speak for this package.
+      - name: Name the declaration by the same hash
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: declared-${{ inputs.submission }}-${{ steps.package.outputs.sha256 }}
+          path: declaration.json
+          if-no-files-found: error
+          retention-days: 30
