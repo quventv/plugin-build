@@ -48,7 +48,7 @@ env:
   VERSION: ${{ inputs.version }}
   TOOL_VERSION: '1.0.0'
   # The SHA-256 of that package on nuget.org, written when it is published; empty, no build runs.
-  TOOL_SHA256: 'f92791f0446804bb9711fe6fe35396901d2095e9d1f4e34847b32b0eb264dd03'
+  TOOL_SHA256: 'cf3c19a0fb237aefc3be69630687228a0672575f9e17b2f2ca64ad000da1e1c2'
   SDK_IMAGE: mcr.microsoft.com/dotnet/sdk:11.0@sha256:d50f6bd1a60bcc7a16eb0ea542e5663a7ddba5308a35f106c53e5c4465873831
 
 jobs:
@@ -143,9 +143,7 @@ jobs:
         run: |
           package="$RUNNER_TEMP/feed/quven.plugins.tool.$TOOL_VERSION.nupkg"
           curl --fail --silent --show-error --location --output "$package" \
-            "https://raw.githubusercontent.com/quventv/plugin-build/main/trial/feed/Quven.Plugins.Tool.$TOOL_VERSION.nupkg"
-          curl --fail --silent --show-error --location --output "$RUNNER_TEMP/feed/quven.plugins.sdk.1.0.0.nupkg" \
-            "https://raw.githubusercontent.com/quventv/plugin-build/main/trial/feed/Quven.Plugins.Sdk.1.0.0.nupkg"
+            "https://api.nuget.org/v3-flatcontainer/quven.plugins.tool/$TOOL_VERSION/quven.plugins.tool.$TOOL_VERSION.nupkg"
           echo "$TOOL_SHA256  $package" | sha256sum --check --strict
 
       - name: Install the packing tool from that file alone
@@ -163,7 +161,7 @@ jobs:
           shopt -s nullglob nocaseglob
           projects=("source/$FOLDER"/*.csproj)
           [[ ${#projects[@]} -eq 1 ]] || exit 1
-          "$RUNNER_TEMP/sdk" bridge ro dotnet restore "${projects[0]}" --locked-mode --source "$RUNNER_TEMP/feed"
+          "$RUNNER_TEMP/sdk" bridge ro dotnet restore "${projects[0]}" --locked-mode
 
       - name: Pack without a network
         run: |
